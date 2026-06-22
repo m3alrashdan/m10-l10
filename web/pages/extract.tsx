@@ -1,8 +1,6 @@
 import { useState } from "react";
 
-import { ExtractResponse } from "../lib/types";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { DefaultService, ExtractResponse, ApiError } from "../lib/api-client";
 
 export default function ExtractPage() {
   const [text, setText] = useState("");
@@ -13,27 +11,20 @@ export default function ExtractPage() {
     setError("");
     setResult(null);
     try {
-      const response = await fetch(`${API_URL}/extract`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      if (response.status === 503) {
-        setError("The backend is starting up — please try again in a moment.");
-        return;
+      const response = await DefaultService.extractExtractPost({ text });
+      setResult(response);
+    } catch (err: any) {
+      if (err instanceof ApiError) {
+        if (err.status === 503) {
+          setError("The backend is starting up — please try again in a moment.");
+        } else if (err.status === 422) {
+          setError(JSON.stringify(err.body?.detail || err.body));
+        } else {
+          setError(`Request failed with status ${err.status}`);
+        }
+      } else {
+        setError("Could not reach the backend.");
       }
-      if (response.status === 422) {
-        const body = await response.json();
-        setError(JSON.stringify(body.detail));
-        return;
-      }
-      if (!response.ok) {
-        setError(`Request failed with status ${response.status}`);
-        return;
-      }
-      setResult(await response.json());
-    } catch {
-      setError("Could not reach the backend.");
     }
   }
 

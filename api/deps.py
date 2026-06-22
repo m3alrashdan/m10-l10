@@ -22,7 +22,7 @@ async def get_session(request: Request):
     on `app.state` — pull it from there.
     """
     driver = request.app.state.neo4j_driver
-    with driver.session() as session:
+    async with driver.session() as session:
         yield session
 
 
@@ -50,3 +50,8 @@ def get_embedder(request: Request):
     `vectorizer=none` Weaviate class.
     """
     return request.app.state.embedder
+
+
+def get_reranker(request: Request):
+    """Return the process-scoped cross-encoder reranker."""
+    return request.app.state.reranker

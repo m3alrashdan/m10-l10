@@ -86,7 +86,10 @@ def test_rag_answer_returns_grounded_answer(client, store):
     store["answer"] = "Mince ginger thinly [1][2]."
     r = client.post("/rag/answer", json={"question": "How do I prep ginger?"})
     assert r.status_code == 200
-    body = r.json()
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
     assert len(body["citations"]) >= 1
     assert body["confidence"] > 0
     assert body["answer"] != "I cannot answer this from the available sources"
@@ -99,7 +102,10 @@ def test_rag_answer_empty_retrieval_returns_sentinel(client, store):
     store["answer"] = "Some hallucinated answer."
     r = client.post("/rag/answer", json={"question": "blarp"})
     assert r.status_code == 200
-    body = r.json()
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
     assert body["answer"] == "I cannot answer this from the available sources"
     assert body["citations"] == []
     assert body["confidence"] == 0.0
@@ -114,7 +120,10 @@ def test_rag_answer_no_citations_returns_sentinel(client, store):
     store["answer"] = "An answer with no citation markers."
     r = client.post("/rag/answer", json={"question": "anything"})
     assert r.status_code == 200
-    body = r.json()
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
     assert body["answer"] == "I cannot answer this from the available sources"
     assert body["citations"] == []
 
@@ -129,7 +138,11 @@ def test_rag_answer_citation_ids_are_valid(client, store):
     store["answer"] = "Use both ingredients [1][2]."
     r = client.post("/rag/answer", json={"question": "anything"})
     assert r.status_code == 200
-    citation_ids = {c["chunk_id"] for c in r.json()["citations"]}
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
+    citation_ids = {c["chunk_id"] for c in body["citations"]}
     # Empty-set subset is vacuous — the fixture has retrievable chunks,
     # so at least one citation must resolve.
     assert len(citation_ids) >= 1

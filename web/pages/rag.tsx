@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { RAGResponse } from "../lib/types";
+import { DefaultService, RAGResponse, ApiError } from "../lib/api-client";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -17,23 +17,63 @@ export default function RagPage() {
     try {
       const response = await fetch(`${API_URL}/rag/answer`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
         body: JSON.stringify({ question, k: 4 }),
       });
+      
       if (response.status === 503) {
         setError("The backend is starting up — please try again in a moment.");
+        setLoading(false);
         return;
       }
       if (response.status === 422) {
         const body = await response.json();
         setError(JSON.stringify(body.detail));
+        setLoading(false);
         return;
       }
       if (!response.ok) {
         setError(`Request failed with status ${response.status}`);
+        setLoading(false);
         return;
       }
-      setResult(await response.json());
+
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder("utf-8");
+      
+      if (!reader) {
+        setLoading(false);
+        return;
+      }
+      
+      let currentAnswer = "";
+      
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        
+        const chunk = decoder.decode(value, { stream: true });
+        const lines = chunk.split('\n');
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const dataStr = line.slice(6).trim();
+            if (!dataStr) continue;
+            try {
+              const data = JSON.parse(dataStr);
+              if (data.token !== undefined) {
+                currentAnswer += data.token;
+                // incrementally update answer without citations initially
+                setResult({ answer: currentAnswer, citations: [], confidence: 0 });
+              } else if (data.answer !== undefined) {
+                // final payload
+                setResult(data);
+              }
+            } catch (e) {
+              console.error("Error parsing SSE JSON", e);
+            }
+          }
+        }
+      }
     } catch {
       setError("Could not reach the backend.");
     } finally {
