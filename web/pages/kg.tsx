@@ -1,20 +1,34 @@
 import { useState } from "react";
 
-// TODO: import { KGResponse } from "../lib/types".
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { DefaultService, KGResponse, ApiError } from "../lib/api-client";
 
 export default function KgPage() {
   const [question, setQuestion] = useState("");
-  // TODO: track result + error state.
+  const [result, setResult] = useState<KGResponse | null>(null);
+  const [error, setError] = useState("");
 
   async function submit() {
-    // TODO:
-    // 1. POST to `${API_URL}/kg/query` with JSON body { question }.
-    // 2. Handle 422 (unsupported question) — surface the supported_patterns
-    //    list to the user from the response detail.
-    // 3. Render the cypher and table of rows.
+    setError("");
+    setResult(null);
+    try {
+      const response = await DefaultService.kgQueryKgQueryPost({ question });
+      setResult(response);
+    } catch (err: any) {
+      if (err instanceof ApiError) {
+        if (err.status === 503) {
+          setError("The backend is starting up — please try again in a moment.");
+        } else if (err.status === 422) {
+          setError(JSON.stringify(err.body?.detail || err.body));
+        } else {
+          setError(`Request failed with status ${err.status}`);
+        }
+      } else {
+        setError("Could not reach the backend.");
+      }
+    }
   }
+
+  const columns = result?.rows.length ? Object.keys(result.rows[0]) : [];
 
   return (
     <main>
@@ -25,8 +39,26 @@ export default function KgPage() {
         placeholder="e.g. Find Sichuan recipes"
       />
       <button onClick={submit} disabled={!question}>Ask</button>
-      {/* TODO: render cypher in a <pre>, rows in a <table> with each
-                row having `data-testid="kg-row"`. */}
+      {error && <p className="error">{error}</p>}
+      {result && (
+        <section>
+          <h2>Cypher</h2>
+          <pre>{result.cypher}</pre>
+          <h2>Rows ({result.count})</h2>
+          <table>
+            <thead>
+              <tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr>
+            </thead>
+            <tbody>
+              {result.rows.map((row, index) => (
+                <tr data-testid="kg-row" key={index}>
+                  {columns.map((column) => <td key={column}>{String(row[column] ?? "")}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
     </main>
   );
 }
