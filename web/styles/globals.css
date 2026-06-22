@@ -4,3 +4,8 @@ button { padding: 0.5rem 1rem; }
 table { border-collapse: collapse; width: 100%; }
 th, td { border: 1px solid #ddd; padding: 0.5rem; text-align: left; }
 .entity-span { background: #ffd; padding: 0 0.2rem; border-radius: 3px; }
+.entity-list { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1rem; }
+.entity-span small { color: #555; font-weight: 700; margin-left: 0.25rem; }
+.citation-marker { color: #005fcc; font-weight: 700; padding-left: 0.1rem; }
+.error { color: #b00020; font-weight: 600; }
+pre { background: #f6f8fa; overflow-x: auto; padding: 0.75rem; }
