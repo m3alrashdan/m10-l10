@@ -70,6 +70,26 @@ def sigmoid(x: float) -> float:
     return 1 / (1 + math.exp(-x))
 
 
+_STREAM_SENTINEL = object()
+
+
+async def _aiter_streamer(streamer):
+    """Yield streamer tokens without blocking the event loop.
+
+    `TextIteratorStreamer.__next__` blocks until the background
+    generation thread produces the next token. Calling it directly from
+    the coroutine would freeze the event loop *before* the generation
+    task gets a chance to run — a deadlock. Pulling each token through
+    `asyncio.to_thread` keeps the loop free to schedule that task.
+    """
+    iterator = iter(streamer)
+    while True:
+        token = await asyncio.to_thread(next, iterator, _STREAM_SENTINEL)
+        if token is _STREAM_SENTINEL:
+            break
+        yield token
+
+
 async def do_retrieval(question: str, embedder, weaviate_client, reranker, k: int, limit: int = 20) -> list[dict]:
     vector = await asyncio.to_thread(embedder.encode, question)
     vector_list = vector.tolist()
@@ -121,12 +141,10 @@ async def compose_rag(question: str, embedder, weaviate_client, generator, reran
     task = asyncio.create_task(asyncio.to_thread(run_generation))
     
     generated_text = ""
-    for new_text in streamer:
+    async for new_text in _aiter_streamer(streamer):
         generated_text += new_text
         yield f"data: {json.dumps({'token': new_text})}\n\n"
-        # Small sleep to yield to event loop
-        await asyncio.sleep(0)
-        
+
     await task
     
     citations = extract_citations(generated_text, numbered)
@@ -160,11 +178,10 @@ async def compose_rag(question: str, embedder, weaviate_client, generator, reran
         task_hop = asyncio.create_task(asyncio.to_thread(run_generation_hop))
         
         generated_text_hop = ""
-        for new_text in streamer_hop:
+        async for new_text in _aiter_streamer(streamer_hop):
             generated_text_hop += new_text
             yield f"data: {json.dumps({'token': new_text})}\n\n"
-            await asyncio.sleep(0)
-            
+
         await task_hop
         
         citations_hop = extract_citations(generated_text_hop, numbered_hop)
