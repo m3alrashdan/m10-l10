@@ -86,7 +86,10 @@ def test_rag_answer_returns_grounded_answer(client, store):
     store["answer"] = "Mince ginger thinly [1][2]."
     r = client.post("/rag/answer", json={"question": "How do I prep ginger?"})
     assert r.status_code == 200
-    body = r.json()
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
     assert len(body["citations"]) >= 1
     assert body["confidence"] > 0
     assert body["answer"] != "I cannot answer this from the available sources"
@@ -99,7 +102,10 @@ def test_rag_answer_empty_retrieval_returns_sentinel(client, store):
     store["answer"] = "Some hallucinated answer."
     r = client.post("/rag/answer", json={"question": "blarp"})
     assert r.status_code == 200
-    body = r.json()
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
     assert body["answer"] == "I cannot answer this from the available sources"
     assert body["citations"] == []
     assert body["confidence"] == 0.0
@@ -114,7 +120,10 @@ def test_rag_answer_no_citations_returns_sentinel(client, store):
     store["answer"] = "An answer with no citation markers."
     r = client.post("/rag/answer", json={"question": "anything"})
     assert r.status_code == 200
-    body = r.json()
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
     assert body["answer"] == "I cannot answer this from the available sources"
     assert body["citations"] == []
 
@@ -129,7 +138,11 @@ def test_rag_answer_citation_ids_are_valid(client, store):
     store["answer"] = "Use both ingredients [1][2]."
     r = client.post("/rag/answer", json={"question": "anything"})
     assert r.status_code == 200
-    citation_ids = {c["chunk_id"] for c in r.json()["citations"]}
+    import json
+    lines = r.text.splitlines()
+    data_lines = [json.loads(line.removeprefix("data: ")) for line in lines if line.startswith("data: ")]
+    body = data_lines[-1]
+    citation_ids = {c["chunk_id"] for c in body["citations"]}
     # Empty-set subset is vacuous — the fixture has retrievable chunks,
     # so at least one citation must resolve.
     assert len(citation_ids) >= 1
@@ -213,21 +226,22 @@ def test_lifespan_loads_resources_once(monkeypatch):
     monkeypatch.setenv("WEAVIATE_URL", "http://localhost:8080")
     monkeypatch.setenv("WEB_ORIGIN", "http://localhost:3000")
 
-    counts = {"neo4j": 0, "weaviate": 0, "nlp": 0, "generator": 0, "embedder": 0}
+    counts = {"neo4j": 0, "weaviate": 0, "nlp": 0, "generator": 0, "embedder": 0, "reranker": 0}
 
     class _FakeDriver:
         def session(self):
             class _S:
-                def __enter__(self_): return self_
-                def __exit__(self_, *a): pass
-                def run(self_, *_a, **_kw):
+                async def __aenter__(self_): return self_
+                async def __aexit__(self_, *a): return False
+                async def run(self_, *_a, **_kw):
                     class _R:
-                        def single(_self): return None
-                        def __iter__(_self): return iter(())
+                        async def single(_self): return None
+                        def __aiter__(_self): return _self
+                        async def __anext__(_self): raise StopAsyncIteration
                         def data(_self): return {}
                     return _R()
             return _S()
-        def close(self): pass
+        async def close(self): pass
 
     class _FakeWeaviateClient:
         def __init__(self, *_a, **_kw): pass
@@ -270,16 +284,20 @@ def test_lifespan_loads_resources_once(monkeypatch):
     def _fake_st(*_a, **_kw):
         counts["embedder"] += 1
         return _FakeEmbedder()
+    def _fake_cross_encoder(*_a, **_kw):
+        counts["reranker"] += 1
+        return object()
 
     # Force a fresh import so module-level patches take effect.
     import api.main as main_mod
     importlib.reload(main_mod)
 
-    monkeypatch.setattr(main_mod.GraphDatabase, "driver", _fake_neo4j_driver)
+    monkeypatch.setattr(main_mod.AsyncGraphDatabase, "driver", staticmethod(_fake_neo4j_driver))
     monkeypatch.setattr(main_mod.weaviate, "Client", _fake_weaviate)
     monkeypatch.setattr(main_mod.spacy, "load", _fake_spacy_load)
     monkeypatch.setattr(main_mod, "load_generator", _fake_load_generator)
     monkeypatch.setattr(main_mod, "SentenceTransformer", _fake_st)
+    monkeypatch.setattr(main_mod, "CrossEncoder", _fake_cross_encoder)
 
     # Run the REAL lifespan (no override) and exercise three requests.
     with TestClient(main_mod.app) as c:
@@ -292,6 +310,7 @@ def test_lifespan_loads_resources_once(monkeypatch):
     assert counts["nlp"] == 1, f"spacy.load constructed {counts['nlp']} times"
     assert counts["generator"] == 1, f"load_generator called {counts['generator']} times"
     assert counts["embedder"] == 1, f"SentenceTransformer constructed {counts['embedder']} times"
+    assert counts["reranker"] == 1, f"CrossEncoder constructed {counts['reranker']} times"
 
 
 # ---------- v2-only Pydantic discipline -----------------------------

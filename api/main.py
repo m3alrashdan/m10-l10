@@ -15,23 +15,69 @@ Discipline gates the autograder enforces:
 - `/healthz` does NOT touch Neo4j or Weaviate.
 """
 import os
+import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from neo4j import AsyncGraphDatabase
+from passlib.context import CryptContext
 
-from .deps import get_embedder, get_generator, get_nlp, get_session, get_weaviate
+from .auth import (
+    create_access_token,
+    require_api_key_or_jwt,
+    require_jwt_scope,
+)
+from .deps import get_embedder, get_generator, get_nlp, get_session, get_weaviate, get_reranker
+from .kg import UnsupportedQueryError, wrap_kg_query
+from .m8_rag.generator import load_generator
 from .models import (
-    Entity,
     ExtractRequest,
     ExtractResponse,
     HealthResponse,
     KGRequest,
     KGResponse,
+    LoginRequest,
+    ReadyDetail,
     RAGRequest,
     RAGResponse,
+    TokenResponse,
     UnsupportedQueryDetail,
 )
+from .nlp import extract_entities
+from .rag import compose_rag
+from .w9b_mapper.shapes import SUPPORTED_PATTERNS
+
+
+class _SpacyLoader:
+    def load(self, *args, **kwargs):
+        import spacy as spacy_module
+
+        return spacy_module.load(*args, **kwargs)
+
+
+class _WeaviateLoader:
+    def Client(self, *args, **kwargs):
+        import weaviate as weaviate_module
+
+        return weaviate_module.Client(*args, **kwargs)
+
+
+def SentenceTransformer(*args, **kwargs):
+    from sentence_transformers import SentenceTransformer as sentence_transformer_cls
+
+    return sentence_transformer_cls(*args, **kwargs)
+
+
+def CrossEncoder(*args, **kwargs):
+    from sentence_transformers import CrossEncoder as cross_encoder_cls
+
+    return cross_encoder_cls(*args, **kwargs)
+
+
+spacy = _SpacyLoader()
+weaviate = _WeaviateLoader()
 
 
 @asynccontextmanager
@@ -43,93 +89,164 @@ async def lifespan(app: FastAPI):
     flan-t5-base generator. Stash each on `app.state` so `Depends()`
     helpers can resolve them.
     """
-    # TODO: construct the five resources once and stash each on
-    #       `app.state` (see deps.py for the attribute names the
-    #       autograder pins):
-    #         - Neo4j Bolt driver — read the URI + credentials from
-    #           os.environ.
-    #         - Weaviate client — read WEAVIATE_URL from os.environ.
-    #         - spaCy pipeline — the `en_core_web_sm` model installed by
-    #           the Lab Dockerfile.
-    #         - flan-t5-base generator — load via the vendored helper in
-    #           `.m8_rag` (do NOT modify the m8_rag package).
-    #         - sentence-transformers embedder — load the same model
-    #           the seed used (`sentence-transformers/all-MiniLM-L6-v2`).
-    #           Required for the query-side embedding `/rag/answer`
-    #           needs to do, since the Weaviate class is
-    #           `vectorizer=none`.
-    # Then `yield` (so request handling can proceed), and on shutdown
-    # close the Neo4j driver.
-    yield
+    app.state.neo4j_driver = AsyncGraphDatabase.driver(
+        os.getenv("NEO4J_URI", "bolt://localhost:7687"),
+        auth=(
+            os.getenv("NEO4J_USER", "neo4j"),
+            os.getenv("NEO4J_PASSWORD", "password"),
+        ),
+    )
+    app.state.weaviate_client = weaviate.Client(os.getenv("WEAVIATE_URL", "http://localhost:8080"))
+    app.state.nlp = spacy.load("en_core_web_sm")
+    app.state.generator = load_generator()
+    app.state.embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+    app.state.reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+    try:
+        yield
+    finally:
+        await app.state.neo4j_driver.close()
 
 
 app = FastAPI(title="M10 Recipe Service", lifespan=lifespan)
 
-# TODO: register CORSMiddleware so the Next.js frontend can call the
-#       API from the browser. Allow the origin set by the WEB_ORIGIN
-#       env var (with a sensible localhost default for `npm run dev`).
-#       See the Reading's CORS section for the middleware arguments.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[os.getenv("WEB_ORIGIN", "http://localhost:3000")],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-@app.post("/extract")
-def extract(req, nlp=Depends(get_nlp)):
+# --- Auth (Stretch Tue) ----------------------------------------------
+#
+# Dev fixture user store. A production service would resolve users from a
+# real database; the stretch scopes this to one hardcoded user whose
+# password is checked against a bcrypt hash — never a plaintext compare.
+# The value below is `bcrypt("admin")`; rotate it by re-hashing a new
+# password with passlib.
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+_DEV_USERS = {
+    "admin": "$2b$12$WL4lZQqoBnhkmyPsH2m8qu03h8Bk1dfgdY6FKSH38u9DW5cIfXHOK",
+}
+
+
+@app.post("/auth/login", response_model=TokenResponse)
+async def login(req: LoginRequest):
+    """Exchange dev-fixture credentials for a signed JWT.
+
+    Returns 401 on an unknown user or a bad password — the same status
+    for both, so the response does not leak which usernames exist.
+    """
+    stored_hash = _DEV_USERS.get(req.username)
+    if not stored_hash or not pwd_context.verify(req.password, stored_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+        )
+    token = create_access_token(subject=req.username)
+    return TokenResponse(access_token=token)
+
+
+@app.get("/admin/echo")
+async def admin_echo(payload: dict = Depends(require_jwt_scope)):
+    """JWT-only admin endpoint. Echoes the decoded token payload.
+
+    An API key is a valid credential for the Lab endpoints but lacks the
+    admin scope, so `require_jwt_scope` answers it with 403 (not 401).
+    """
+    return payload
+
+
+@app.post("/extract", response_model=ExtractResponse)
+async def extract(
+    req: ExtractRequest,
+    _auth: dict = Depends(require_api_key_or_jwt),
+    nlp=Depends(get_nlp),
+):
     """Run spaCy NER on the input text; return entities ordered by `start`.
 
     Returns ExtractResponse with entities sorted by `start` ascending.
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run NER via the helper in nlp.py, and return the
-    #       typed response.
-    raise NotImplementedError
+    entities = await asyncio.to_thread(extract_entities, req.text, nlp)
+    return ExtractResponse(entities=entities)
 
 
-@app.post("/kg/query")
-def kg_query(req, session=Depends(get_session)):
+@app.post("/kg/query", response_model=KGResponse)
+async def kg_query(
+    req: KGRequest,
+    _auth: dict = Depends(require_api_key_or_jwt),
+    session=Depends(get_session),
+):
     """Run the W9B mapper and execute the resulting Cypher.
 
     Returns KGResponse(cypher=..., rows=[r.data() for r in session.run(...)], count=len(rows)).
     UnsupportedQueryError → HTTPException(422, detail=UnsupportedQueryDetail(...).model_dump()).
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run the W9B mapper via the helper in kg.py,
-    #       execute the cypher in a Neo4j session, materialize the rows,
-    #       and return the typed response. Convert UnsupportedQueryError
-    #       to a structured 422.
-    raise NotImplementedError
+    try:
+        cypher, params = await asyncio.to_thread(wrap_kg_query, req.question)
+    except UnsupportedQueryError as exc:
+        detail = UnsupportedQueryDetail(
+            reason="unsupported_question",
+            supported_patterns=list(SUPPORTED_PATTERNS),
+        )
+        raise HTTPException(status_code=422, detail=detail.model_dump()) from exc
+
+    result = await session.run(cypher, **params)
+    rows = [record.data() async for record in result]
+    return KGResponse(cypher=cypher, rows=rows, count=len(rows))
 
 
 @app.post("/rag/answer")
-def rag_answer(req, weaviate_client=Depends(get_weaviate), generator=Depends(get_generator), embedder=Depends(get_embedder)):
+async def rag_answer(
+    req: RAGRequest,
+    _auth: dict = Depends(require_api_key_or_jwt),
+    weaviate_client=Depends(get_weaviate),
+    generator=Depends(get_generator),
+    embedder=Depends(get_embedder),
+    reranker=Depends(get_reranker),
+):
     """Retrieve → assemble → generate → cite → grounding check.
 
-    Returns RAGResponse with citations populated when a grounded answer
-    is available, or the SENTINEL with empty citations when retrieval
-    or citation extraction fails.
+    Returns SSE streaming response with RAGResponse-equivalent JSON chunks.
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run the RAG composition via the helper in rag.py
-    #       (passing the injected weaviate client and generator), and
-    #       return the typed response.
-    raise NotImplementedError
+    return StreamingResponse(
+        compose_rag(req.question, embedder, weaviate_client, generator, reranker, req.k),
+        media_type="text/event-stream"
+    )
 
 
-@app.get("/healthz")
-def healthz():
+@app.get("/healthz", response_model=HealthResponse)
+async def healthz():
     """Liveness probe. Must NOT touch Neo4j or Weaviate."""
-    # TODO: wire response_model on the decorator and return the typed
-    #       liveness response.
-    raise NotImplementedError
+    return HealthResponse(status="ok")
 
 
-@app.get("/readyz")
-def readyz(session=Depends(get_session), weaviate_client=Depends(get_weaviate)):
+@app.get("/readyz", response_model=ReadyDetail)
+async def readyz(session=Depends(get_session), weaviate_client=Depends(get_weaviate)):
     """Readiness probe.
 
     Returns 200 only if `RETURN 1` against Neo4j AND `client.is_ready()`
     against Weaviate both succeed within 2 seconds. Otherwise 503 with
     structured detail naming which backend failed.
     """
-    # TODO: probe both backends within the 2-second budget, populate
-    #       the readiness detail, and raise an HTTP error with the
-    #       readiness detail if either probe fails.
-    raise NotImplementedError
+    detail = {"neo4j": "ok", "weaviate": "ok"}
+
+    try:
+        result = await session.run("RETURN 1 AS ok")
+        await result.single()
+    except Exception:
+        detail["neo4j"] = "unavailable"
+
+    try:
+        ready = await asyncio.to_thread(weaviate_client.is_ready)
+        if not ready:
+            detail["weaviate"] = "unavailable"
+    except Exception:
+        detail["weaviate"] = "unavailable"
+
+    ready_detail = ReadyDetail(**detail)
+    if detail["neo4j"] != "ok" or detail["weaviate"] != "ok":
+        raise HTTPException(status_code=503, detail=ready_detail.model_dump())
+    return ready_detail

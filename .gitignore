@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+venv/
 .env
 .env.local
 .pytest_cache/
@@ -9,3 +10,7 @@ node_modules/
 .next/
 playwright-report/
 test-results/
+*.whl
+weaviate_src/
+dump_openapi.py
+openapi.json
