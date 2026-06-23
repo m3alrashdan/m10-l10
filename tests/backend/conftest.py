@@ -278,5 +278,25 @@ def client(store, monkeypatch):
         yield
 
     main_module.app.router.lifespan_context = _lifespan
-    with TestClient(main_module.app) as c:
-        yield c
+
+    # The Tue stretch (auth layer) gates the Lab endpoints behind an
+    # API-key-OR-JWT dependency. These backend tests exercise the
+    # endpoints' business logic, not the auth contract (that lives in
+    # tests/auth), so bypass the gate with a dependency override — the
+    # standard FastAPI pattern for testing protected routes. Guarded by
+    # try/except so the fixture still works on a branch without api/auth.
+    try:
+        from api.auth import require_api_key_or_jwt
+    except ImportError:
+        require_api_key_or_jwt = None
+    else:
+        main_module.app.dependency_overrides[require_api_key_or_jwt] = (
+            lambda: {"auth": "test-override"}
+        )
+
+    try:
+        with TestClient(main_module.app) as c:
+            yield c
+    finally:
+        if require_api_key_or_jwt is not None:
+            main_module.app.dependency_overrides.pop(require_api_key_or_jwt, None)

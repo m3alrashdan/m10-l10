@@ -1,8 +1,11 @@
+import { useRouter } from "next/router";
 import { useState } from "react";
 
-import { DefaultService, KGResponse, ApiError } from "../lib/api-client";
+import { KGResponse } from "../lib/api-client";
+import { API_URL, authFetch } from "../lib/api";
 
 export default function KgPage() {
+  const router = useRouter();
   const [question, setQuestion] = useState("");
   const [result, setResult] = useState<KGResponse | null>(null);
   const [error, setError] = useState("");
@@ -11,20 +14,37 @@ export default function KgPage() {
     setError("");
     setResult(null);
     try {
-      const response = await DefaultService.kgQueryKgQueryPost({ question });
-      setResult(response);
-    } catch (err: any) {
-      if (err instanceof ApiError) {
-        if (err.status === 503) {
-          setError("The backend is starting up — please try again in a moment.");
-        } else if (err.status === 422) {
-          setError(JSON.stringify(err.body?.detail || err.body));
-        } else {
-          setError(`Request failed with status ${err.status}`);
-        }
-      } else {
-        setError("Could not reach the backend.");
+      const res = await authFetch(`${API_URL}/kg/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question }),
+      });
+
+      if (res.status === 401) {
+        router.push("/login");
+        return;
       }
+      if (res.status === 403) {
+        setError("Insufficient scope — your credentials don't grant access to this resource.");
+        return;
+      }
+      if (res.status === 503) {
+        setError("The backend is starting up — please try again in a moment.");
+        return;
+      }
+      if (res.status === 422) {
+        const body = await res.json();
+        setError(JSON.stringify(body?.detail ?? body));
+        return;
+      }
+      if (!res.ok) {
+        setError(`Request failed with status ${res.status}`);
+        return;
+      }
+
+      setResult((await res.json()) as KGResponse);
+    } catch {
+      setError("Could not reach the backend.");
     }
   }
 

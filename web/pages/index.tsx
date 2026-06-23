@@ -5,6 +5,7 @@ export default function Home() {
     <main>
       <h1>M10 Recipe Service — Demo</h1>
       <ul>
+        <li><Link href="/login">Sign in</Link></li>
         <li><Link href="/extract">Extract entities</Link></li>
         <li><Link href="/kg">Query the recipe knowledge graph</Link></li>
         <li><Link href="/rag">Ask a recipe question (RAG)</Link></li>

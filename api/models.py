@@ -102,6 +102,22 @@ class RAGResponse(BaseModel):
     confidence: float
 
 
+# --- Auth (Stretch Tue) ---------------------------------------------
+
+class LoginRequest(BaseModel):
+    """Request body for POST /auth/login."""
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(..., min_length=1, max_length=150)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class TokenResponse(BaseModel):
+    """Response body for POST /auth/login — an OAuth2 bearer token."""
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+
+
 # --- Health / readiness ---------------------------------------------
 
 class HealthResponse(BaseModel):

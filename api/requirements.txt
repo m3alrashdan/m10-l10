@@ -10,3 +10,10 @@ transformers==4.39.3
 torch==2.2.1
 pytest==8.0.2
 pytest-asyncio==0.23.5
+# Stretch Tue (auth layer): JWT signing/verification + password hashing.
+python-jose[cryptography]>=3,<4
+passlib[bcrypt]>=1.7,<2
+# passlib 1.7.x's bcrypt backend probe crashes on bcrypt>=4.1; pin to the
+# last compatible release. passlib[bcrypt] is satisfied by this and won't
+# upgrade it.
+bcrypt==4.0.1

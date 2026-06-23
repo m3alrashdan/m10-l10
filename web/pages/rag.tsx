@@ -1,10 +1,11 @@
+import { useRouter } from "next/router";
 import { useState } from "react";
 
-import { DefaultService, RAGResponse, ApiError } from "../lib/api-client";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { RAGResponse } from "../lib/api-client";
+import { API_URL, authFetch } from "../lib/api";
 
 export default function RagPage() {
+  const router = useRouter();
   const [question, setQuestion] = useState("");
   const [result, setResult] = useState<RAGResponse | null>(null);
   const [error, setError] = useState("");
@@ -15,12 +16,22 @@ export default function RagPage() {
     setResult(null);
     setLoading(true);
     try {
-      const response = await fetch(`${API_URL}/rag/answer`, {
+      const response = await authFetch(`${API_URL}/rag/answer`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
         body: JSON.stringify({ question, k: 4 }),
       });
-      
+
+      if (response.status === 401) {
+        router.push("/login");
+        setLoading(false);
+        return;
+      }
+      if (response.status === 403) {
+        setError("Insufficient scope — your credentials don't grant access to this resource.");
+        setLoading(false);
+        return;
+      }
       if (response.status === 503) {
         setError("The backend is starting up — please try again in a moment.");
         setLoading(false);

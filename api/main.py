@@ -18,11 +18,17 @@ import os
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j import AsyncGraphDatabase
+from passlib.context import CryptContext
 
+from .auth import (
+    create_access_token,
+    require_api_key_or_jwt,
+    require_jwt_scope,
+)
 from .deps import get_embedder, get_generator, get_nlp, get_session, get_weaviate, get_reranker
 from .kg import UnsupportedQueryError, wrap_kg_query
 from .m8_rag.generator import load_generator
@@ -32,9 +38,11 @@ from .models import (
     HealthResponse,
     KGRequest,
     KGResponse,
+    LoginRequest,
     ReadyDetail,
     RAGRequest,
     RAGResponse,
+    TokenResponse,
     UnsupportedQueryDetail,
 )
 from .nlp import extract_entities
@@ -110,8 +118,53 @@ app.add_middleware(
 )
 
 
+# --- Auth (Stretch Tue) ----------------------------------------------
+#
+# Dev fixture user store. A production service would resolve users from a
+# real database; the stretch scopes this to one hardcoded user whose
+# password is checked against a bcrypt hash — never a plaintext compare.
+# The value below is `bcrypt("admin")`; rotate it by re-hashing a new
+# password with passlib.
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+_DEV_USERS = {
+    "admin": "$2b$12$WL4lZQqoBnhkmyPsH2m8qu03h8Bk1dfgdY6FKSH38u9DW5cIfXHOK",
+}
+
+
+@app.post("/auth/login", response_model=TokenResponse)
+async def login(req: LoginRequest):
+    """Exchange dev-fixture credentials for a signed JWT.
+
+    Returns 401 on an unknown user or a bad password — the same status
+    for both, so the response does not leak which usernames exist.
+    """
+    stored_hash = _DEV_USERS.get(req.username)
+    if not stored_hash or not pwd_context.verify(req.password, stored_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+        )
+    token = create_access_token(subject=req.username)
+    return TokenResponse(access_token=token)
+
+
+@app.get("/admin/echo")
+async def admin_echo(payload: dict = Depends(require_jwt_scope)):
+    """JWT-only admin endpoint. Echoes the decoded token payload.
+
+    An API key is a valid credential for the Lab endpoints but lacks the
+    admin scope, so `require_jwt_scope` answers it with 403 (not 401).
+    """
+    return payload
+
+
 @app.post("/extract", response_model=ExtractResponse)
-async def extract(req: ExtractRequest, nlp=Depends(get_nlp)):
+async def extract(
+    req: ExtractRequest,
+    _auth: dict = Depends(require_api_key_or_jwt),
+    nlp=Depends(get_nlp),
+):
     """Run spaCy NER on the input text; return entities ordered by `start`.
 
     Returns ExtractResponse with entities sorted by `start` ascending.
@@ -121,7 +174,11 @@ async def extract(req: ExtractRequest, nlp=Depends(get_nlp)):
 
 
 @app.post("/kg/query", response_model=KGResponse)
-async def kg_query(req: KGRequest, session=Depends(get_session)):
+async def kg_query(
+    req: KGRequest,
+    _auth: dict = Depends(require_api_key_or_jwt),
+    session=Depends(get_session),
+):
     """Run the W9B mapper and execute the resulting Cypher.
 
     Returns KGResponse(cypher=..., rows=[r.data() for r in session.run(...)], count=len(rows)).
@@ -144,6 +201,7 @@ async def kg_query(req: KGRequest, session=Depends(get_session)):
 @app.post("/rag/answer")
 async def rag_answer(
     req: RAGRequest,
+    _auth: dict = Depends(require_api_key_or_jwt),
     weaviate_client=Depends(get_weaviate),
     generator=Depends(get_generator),
     embedder=Depends(get_embedder),
